@@ -27,7 +27,7 @@ classifiers = [
 requires-python = ">=3.10,<4"
 dependencies = [
     "cchecksum>=0.0.3,<1",
-    "eth-pydantic-types>=0.2.0,<0.3",
+    "eth-pydantic-types>=0.2.10,<0.3",
     "eth-utils>=2.3.1,<7",
     "msgspec>=0.8",
     "pydantic>=2.5.2,<3",
