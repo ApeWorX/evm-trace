@@ -1,3 +1,5 @@
+from evm_trace.parity import ParityTrace
+from pydantic import ValidationError
 from pathlib import Path
 
 import pytest
@@ -84,3 +86,8 @@ def test_mainnet_tracing_methods_match(mainnet_trace_case):
     )
     assert semantic_tree(struct_tree) == semantic_tree(call_tree) == semantic_tree(parity_tree)
     assert parity_tree == transaction_tree
+
+
+def test_parity_trace_missing_action_raises_validation_error():
+    with pytest.raises(ValidationError):
+        ParityTrace.model_validate({"type": "call", "subtraces": 0, "traceAddress": []})
