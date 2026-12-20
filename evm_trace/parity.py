@@ -92,7 +92,7 @@ class ParityTrace(BaseModel):
 
     @field_validator("call_type", mode="before")
     def convert_call_type(cls, value, info) -> CallType:
-        action = info.data["action"]
+        action = info.data.get("action")
         if isinstance(action, CallAction):
             value = action.call_type
         elif isinstance(action, CreateAction) and action.creation_method:
