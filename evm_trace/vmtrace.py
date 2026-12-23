@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from typing import Any
+from typing import Any, NamedTuple
 
 from eth.vm import opcode_values
 from eth.vm.memory import Memory
@@ -100,6 +100,14 @@ class VMTraceFrame(Struct):
     storage: dict[int, int]
 
 
+class StorageWrite(NamedTuple):
+    """A storage write, with what is needed to undo it."""
+
+    storage: dict[int, int]
+    key: int
+    previous: int | None
+
+
 def to_trace_frames(
     trace: VMTrace | None,
     depth: int = 1,
@@ -126,7 +134,9 @@ def to_trace_frames(
         replacement for Geth-style traces. also contains the address of the current contract
         context.
     """
-    yield from _replay_trace_frames(trace, depth, address, copy_memory, {})
+    storage: dict[int, int] = {}
+    accounts = {address.lower(): storage} if address else {}
+    yield from _replay_trace_frames(trace, depth, address, copy_memory, storage, accounts, [])
 
 
 def _replay_trace_frames(
@@ -134,14 +144,15 @@ def _replay_trace_frames(
     depth: int,
     address: str,
     copy_memory: bool,
+    storage: dict[int, int],
     storage_by_address: dict[str, dict[int, int]],
+    journal: list[StorageWrite],
 ) -> Iterator[VMTraceFrame]:
     if trace is None:
         return
 
     memory = Memory()
     stack = Stack()
-    storage = storage_by_address.setdefault(address.lower(), {}) if address else {}
     read_memory = memory.read_bytes if copy_memory else memory.read
 
     for op in trace.ops:
@@ -168,6 +179,7 @@ def _replay_trace_frames(
         )
 
         call_address = ""
+        call_storage: dict[int, int] = {}
         if op.sub and opcode in ("CALL", "STATICCALL"):
             call_address_from_stack = stack.values[-2]
             # Evm natively discards dirty upper bits during CALL
@@ -175,18 +187,31 @@ def _replay_trace_frames(
             if isinstance(call_address_from_stack, bytes) and len(call_address_from_stack) > 20:
                 call_address_from_stack = call_address_from_stack[-20:]
             call_address = Address.__eth_pydantic_validate__(call_address_from_stack)
+            call_storage = storage_by_address.setdefault(call_address.lower(), {})
         elif op.sub and opcode in ("DELEGATECALL", "CALLCODE"):
             call_address = address
+            call_storage = storage
         elif op.sub and opcode in ("CREATE", "CREATE2") and op.ex and op.ex.push:
             # A failed creation only reports zero: its attempted address is not recoverable.
             created = to_int(op.ex.push[-1])
             if created:
                 call_address = Address.__eth_pydantic_validate__(created)
+                call_storage = storage_by_address.setdefault(call_address.lower(), {})
 
         if op.sub:
+            checkpoint = len(journal)
             yield from _replay_trace_frames(
-                op.sub, depth + 1, call_address, copy_memory, storage_by_address
+                op.sub,
+                depth + 1,
+                call_address,
+                copy_memory,
+                call_storage,
+                storage_by_address,
+                journal,
             )
+            call_succeeded = op.ex and op.ex.push and to_int(op.ex.push[-1])
+            if opcode == "STATICCALL" or not call_succeeded:
+                _revert_storage(journal, checkpoint)
 
         if op.ex:
             if (
@@ -224,7 +249,19 @@ def _replay_trace_frames(
                 stack.push_int(0)
 
             if op.ex.store:
-                storage[op.ex.store.key] = op.ex.store.val
+                key = op.ex.store.key
+                journal.append(StorageWrite(storage, key, storage.get(key)))
+                storage[key] = op.ex.store.val
+
+
+def _revert_storage(journal: list[StorageWrite], checkpoint: int) -> None:
+    """Undo the storage writes made since `checkpoint`, newest first."""
+    while len(journal) > checkpoint:
+        write = journal.pop()
+        if write.previous is None:
+            del write.storage[write.key]
+        else:
+            write.storage[write.key] = write.previous
 
 
 def _expand_memory(memory: Memory, opcode: str, stack: Stack) -> None:

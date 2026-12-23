@@ -4,6 +4,10 @@ import pytest
 
 from evm_trace.vmtrace import IncompleteTraceError, VMTrace, from_rpc_response, to_trace_frames
 
+ROOT = "0x0000000000000000000000000000000000001001"
+TARGET = "0x0000000000000000000000000000000000001002"
+OTHER_TARGET = "0x0000000000000000000000000000000000001003"
+
 
 def decode(code, ops):
     trace = from_rpc_response(
@@ -22,6 +26,27 @@ def operation(pc, push=(), *, mem=None, sub=None, executed=True):
         "ex": {"used": 100, "push": list(push), "mem": mem, "store": None} if executed else None,
         "sub": sub,
     }
+
+
+def stop():
+    return {**operation(0), "op": "STOP"}
+
+
+def sstore(value):
+    """Operations writing `value` to slot 1."""
+    write = {**operation(0), "op": "SSTORE"}
+    write["ex"]["store"] = {"key": "0x1", "val": value}
+    pushes = [{**operation(0, [item]), "op": "PUSH1"} for item in (value, "0x1")]
+    return [*pushes, write]
+
+
+def call(opcode, target, child_ops, result="0x1"):
+    """Operations calling `target`, with dirty upper address bits and no calldata or output."""
+    dirty_target = f"0xff{'00' * 11}{target[2:]}"
+    zeros = ["0x0"] * (5 if opcode in ("CALL", "CALLCODE") else 4)
+    pushes = [{**operation(0, [value]), "op": "PUSH32"} for value in (*zeros, dirty_target, "0xff")]
+    child = {"code": "0x", "ops": [*child_ops, stop()]}
+    return [*pushes, {**operation(0, [result], sub=child), "op": opcode}]
 
 
 def test_vmtrace_decodes_without_erigon_extensions():
@@ -81,35 +106,68 @@ def test_vmtrace_memory_reads_and_mcopy_without_deltas(copy_memory):
     assert frames[-1][1] == []
 
 
-@pytest.mark.parametrize("opcode", ["f1", "f2", "f4", "fa"])
-def test_vmtrace_call_context(opcode):
-    # Empty calldata/output; dirty upper address bits are discarded.
-    target = "0xff" + "00" * 29 + "1002"
-    values = ["0x0"] * (5 if opcode in ("f1", "f2") else 4) + [target, "0xff"]
-    ops = [dict(operation(i, [value]), op="PUSH32") for i, value in enumerate(values)]
-    sstore = operation(2)
-    sstore["ex"]["store"] = {"key": "0x1", "val": "0x2"}
-    child_ops = [
-        dict(operation(0, ["0x2"]), op="PUSH1"),
-        dict(operation(1, ["0x1"]), op="PUSH1"),
-        dict(sstore, op="SSTORE"),
-        dict(operation(3), op="STOP"),
-    ]
-    ops.append(
-        dict(
-            operation(len(values), ["0x1"], sub={"code": "0x", "ops": child_ops}),
-            op={"f1": "CALL", "f2": "CALLCODE", "f4": "DELEGATECALL", "fa": "STATICCALL"}[opcode],
-        )
-    )
-    ops.append(dict(operation(len(values) + 1), op="STOP"))
-    root = "0x0000000000000000000000000000000000001001"
-    *_, child_stop, parent_stop = to_trace_frames(decode("0x", ops), address=root)
-    shares_storage = opcode in ("f2", "f4")
+@pytest.mark.parametrize("root", [ROOT, ""], ids=["root_address", "no_root_address"])
+@pytest.mark.parametrize("opcode", ["CALL", "CALLCODE", "DELEGATECALL", "STATICCALL"])
+def test_vmtrace_call_context(opcode, root):
+    trace = decode("0x", [*call(opcode, TARGET, sstore("0x2")), stop()])
+    *_, child_stop, parent_stop = to_trace_frames(trace, address=root)
+    shares_storage = opcode in ("CALLCODE", "DELEGATECALL")
     assert child_stop.depth == 2
-    assert child_stop.address.lower() == (
-        root if shares_storage else "0x0000000000000000000000000000000000001002"
-    )
+    assert child_stop.address.lower() == (root if shares_storage else TARGET)
     assert parent_stop.storage == ({1: 2} if shares_storage else {})
+
+
+@pytest.mark.parametrize(
+    "outer,inner,middle_storage,root_storage",
+    [
+        ("DELEGATECALL", "DELEGATECALL", {1: 2}, {1: 2}),
+        ("DELEGATECALL", "CALLCODE", {1: 2}, {1: 2}),
+        ("CALL", "DELEGATECALL", {1: 2}, {}),
+        ("DELEGATECALL", "CALL", {}, {}),
+    ],
+)
+def test_to_trace_frames_nested_call_storage(outer, inner, middle_storage, root_storage):
+    middle = call(inner, OTHER_TARGET, sstore("0x2"))
+    trace = decode("0x", [*call(outer, TARGET, middle), stop()])
+    *_, middle_stop, root_stop = to_trace_frames(trace, address=ROOT)
+    assert (middle_stop.depth, middle_stop.storage) == (2, middle_storage)
+    assert (root_stop.depth, root_stop.storage) == (1, root_storage)
+
+
+@pytest.mark.parametrize(
+    "first,second,second_target,expected",
+    [
+        ("CALL", "CALL", TARGET, {1: 2}),
+        ("CALL", "CALL", OTHER_TARGET, {}),
+        ("CALL", "STATICCALL", TARGET, {1: 2}),
+        ("CALL", "STATICCALL", OTHER_TARGET, {}),
+        ("CALL", "DELEGATECALL", TARGET, {}),
+        ("DELEGATECALL", "CALL", TARGET, {}),
+        ("DELEGATECALL", "DELEGATECALL", OTHER_TARGET, {1: 2}),
+        ("CALLCODE", "CALLCODE", OTHER_TARGET, {1: 2}),
+        ("STATICCALL", "CALL", TARGET, {}),
+    ],
+)
+def test_to_trace_frames_sibling_call_storage(first, second, second_target, expected):
+    ops = [*call(first, TARGET, sstore("0x2")), *call(second, second_target, []), stop()]
+    *_, sibling_stop, _ = to_trace_frames(decode("0x", ops), address=ROOT)
+    assert sibling_stop.depth == 2
+    assert sibling_stop.storage == expected
+
+
+@pytest.mark.parametrize("opcode", ["CALL", "CALLCODE", "DELEGATECALL"])
+def test_to_trace_frames_reverted_call_storage(opcode):
+    # The nested call succeeds, but its write is undone with the call that contains it.
+    reverted = [*sstore("0x3"), *call("DELEGATECALL", OTHER_TARGET, sstore("0x4"))]
+    ops = [
+        *call(opcode, TARGET, sstore("0x2")),
+        *call(opcode, TARGET, reverted, result="0x0"),
+        *call(opcode, TARGET, []),
+        stop(),
+    ]
+    *_, last_child_stop, _ = to_trace_frames(decode("0x", ops), address=ROOT)
+    assert last_child_stop.depth == 2
+    assert last_child_stop.storage == {1: 2}
 
 
 def test_vmtrace_failed_opcode_does_not_read_missing_stack():
